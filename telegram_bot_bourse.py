@@ -10,6 +10,8 @@
 #    - Alertes automatiques sur franchissement de seuil haut/bas
 #    - Commandes à la demande : /cours, /liste, /top, /alerte, /suivi
 #    - Graphique intraday (journée en cours) envoyé avec /cours NOM
+#    - Menu de commandes Telegram (bouton « / ») et boutons de choix quand
+#      une commande est lancée sans argument (la saisie libre reste possible)
 #
 #  Dépendances :
 #    pip install python-telegram-bot yfinance requests matplotlib --break-system-packages
@@ -45,9 +47,10 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 
-from telegram import Update, Bot
+from telegram import Update, Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+    ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
+    MessageHandler, filters
 )
 from telegram.constants import ParseMode
 
@@ -647,11 +650,45 @@ def _auth(update: Update) -> bool:
         return True
     return update.effective_chat.id == CHAT_ID
 
+# ── MENU DE COMMANDES ET BOUTONS DE CHOIX ──
+
+# Liste affichée par le bouton « / » de Telegram (déclarée au démarrage)
+MENU_COMMANDES = [
+    ("suivi",   "Cours de la liste suivie"),
+    ("cours",   "Cours et graphique d'une valeur"),
+    ("ajouter", "Ajouter une valeur au suivi"),
+    ("retirer", "Retirer une valeur du suivi"),
+    ("liste",   "Valeurs disponibles par indice"),
+    ("top",     "Meilleures et pires variations"),
+    ("alerte",  "Définir ou consulter une alerte"),
+    ("alertes", "Alertes actives"),
+    ("refresh", "Forcer un rafraîchissement"),
+    ("aide",    "Mémo des commandes"),
+]
+
+_MAX_BOUTONS = 90   # Telegram limite un clavier à 100 boutons
+
+def _noms_suivis() -> list[str]:
+    with _state_lock:
+        return list(_state["watchlist"])
+
+def _clavier_choix(action: str, noms, par_ligne: int = 2) -> InlineKeyboardMarkup | None:
+    """Clavier de boutons : un clic renvoie « action|nom » (callback_data ≤ 64 octets)."""
+    noms = [n for n in noms if len(f"{action}|{n}".encode("utf-8")) <= 64][:_MAX_BOUTONS]
+    if not noms:
+        return None
+    lignes = [
+        [InlineKeyboardButton(n, callback_data=f"{action}|{n}")
+         for n in noms[i:i + par_ligne]]
+        for i in range(0, len(noms), par_ligne)
+    ]
+    return InlineKeyboardMarkup(lignes)
+
 # ── COMMANDES TELEGRAM ──
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "📈 *Bot Suivi Bourse* — Cdes dispo. :\n\n"
         "`/suivi` — affiche liste suivie\n"
         "`/ajouter NOM` — ajoute valeur / liste\n"
@@ -672,13 +709,13 @@ async def cmd_aide(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_suivi(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
-    await update.message.reply_text("⏳ Récupération des cours…")
+    await update.effective_message.reply_text("⏳ Récupération des cours…")
 
     with _state_lock:
         watchlist = list(_state["watchlist"])
 
     if not watchlist:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "La liste de suivi est vide.\nUtilise `/ajouter NOM`.",
             parse_mode=ParseMode.MARKDOWN
         )
@@ -706,27 +743,29 @@ async def cmd_suivi(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for name in watchlist:
         lines.append(_line(name, data.get(name), name in CRYPTO_IDS))
 
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 async def cmd_cours(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
     if not ctx.args:
-        await update.message.reply_text(
-            "Usage : `/cours NOM_OU_TICKER`\nEx : `/cours LVMH` ou `/cours NVDA`",
-            parse_mode=ParseMode.MARKDOWN
+        kb = _clavier_choix("cours", _noms_suivis())
+        await update.effective_message.reply_text(
+            "📈 Touche une valeur suivie, ou tape `/cours NOM_OU_TICKER`"
+            if kb else "Usage : `/cours NOM_OU_TICKER`",
+            parse_mode=ParseMode.MARKDOWN, reply_markup=kb
         )
         return
 
     query = " ".join(ctx.args)
     name  = _resolve_name(query)
     if name is None:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"❌ Valeur *{query}* introuvable.\nUtilise `/liste` pour voir les valeurs disponibles.",
             parse_mode=ParseMode.MARKDOWN
         )
         return
 
-    await update.message.reply_text(f"⏳ Fetch {name}…")
+    await update.effective_message.reply_text(f"⏳ Fetch {name}…")
     crypto = name in CRYPTO_IDS
 
     if crypto:
@@ -746,7 +785,7 @@ async def cmd_cours(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Variation : `{_fmt_pct(d.get('change_pct') if d else None)}`\n"
         f"_Mis à jour : {ts}_"
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
     # ── Graphique intraday ──
     # Pour les actions : symbole yfinance direct (ex. "MC.PA")
@@ -760,7 +799,7 @@ async def cmd_cours(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if chart_path and chart_path.exists():
             try:
                 with open(chart_path, "rb") as img:
-                    await update.message.reply_photo(photo=img)
+                    await update.effective_message.reply_photo(photo=img)
             except Exception as e:
                 log.warning(f"Envoi photo {name} : {e}")
         else:
@@ -770,26 +809,30 @@ async def cmd_cours(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_ajouter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
     if not ctx.args:
-        await update.message.reply_text("Usage : `/ajouter NOM_OU_TICKER`", parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text(
+            "Usage : `/ajouter NOM_OU_TICKER` (une partie du nom suffit)\n"
+            "Les valeurs disponibles : `/liste`",
+            parse_mode=ParseMode.MARKDOWN
+        )
         return
 
     name = _resolve_name(" ".join(ctx.args))
     if name is None:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"❌ *{' '.join(ctx.args)}* introuvable.", parse_mode=ParseMode.MARKDOWN
         )
         return
 
     with _state_lock:
         if name in _state["watchlist"]:
-            await update.message.reply_text(
+            await update.effective_message.reply_text(
                 f"ℹ️ *{name}* est déjà dans le suivi.", parse_mode=ParseMode.MARKDOWN
             )
             return
         _state["watchlist"].append(name)
 
     _save_state()
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"✅ *{name}* ajouté au suivi ({len(_state['watchlist'])} valeurs).",
         parse_mode=ParseMode.MARKDOWN
     )
@@ -797,17 +840,22 @@ async def cmd_ajouter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_retirer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
     if not ctx.args:
-        await update.message.reply_text("Usage : `/retirer NOM_OU_TICKER`", parse_mode=ParseMode.MARKDOWN)
+        kb = _clavier_choix("retirer", _noms_suivis())
+        await update.effective_message.reply_text(
+            "🗑 Touche la valeur à retirer, ou tape `/retirer NOM_OU_TICKER`"
+            if kb else "Usage : `/retirer NOM_OU_TICKER`",
+            parse_mode=ParseMode.MARKDOWN, reply_markup=kb
+        )
         return
 
     name = _resolve_name(" ".join(ctx.args))
     if name is None:
-        await update.message.reply_text(f"❌ introuvable.", parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text(f"❌ introuvable.", parse_mode=ParseMode.MARKDOWN)
         return
 
     with _state_lock:
         if name not in _state["watchlist"]:
-            await update.message.reply_text(
+            await update.effective_message.reply_text(
                 f"ℹ️ *{name}* n'est pas dans le suivi.", parse_mode=ParseMode.MARKDOWN
             )
             return
@@ -816,7 +864,7 @@ async def cmd_retirer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _state["_triggered"].pop(name, None)
 
     _save_state()
-    await update.message.reply_text(f"🗑 *{name}* retiré du suivi.", parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text(f"🗑 *{name}* retiré du suivi.", parse_mode=ParseMode.MARKDOWN)
 
 async def cmd_liste(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
@@ -835,12 +883,15 @@ async def cmd_liste(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "📋 <b>Univers disponible</b> — précise l'index :\n\n"
             + "\n".join(f"<code>/liste {k}</code> — {v} valeurs" for k, v in counts.items())
         )
-        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(
+            msg, parse_mode=ParseMode.HTML,
+            reply_markup=_clavier_choix("liste", univers_map.keys(), par_ligne=3)
+        )
         return
 
     key = ctx.args[0].upper()
     if key not in univers_map:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Index inconnu. Choix : <code>CAC40</code>, <code>SP500</code>, "
             "<code>NASDAQ</code>, <code>MIDCAP</code>, <code>CRYPTO</code>",
             parse_mode=ParseMode.HTML
@@ -861,17 +912,17 @@ async def cmd_liste(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         current = lines[0]
         for line in lines[1:]:
             if len(current) + len(line) + 1 > 4000:
-                await update.message.reply_text(current, parse_mode=ParseMode.HTML)
+                await update.effective_message.reply_text(current, parse_mode=ParseMode.HTML)
                 current = line
             else:
                 current += "\n" + line
-        await update.message.reply_text(current, parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(current, parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
-    await update.message.reply_text("⏳ Calcul du classement…")
+    await update.effective_message.reply_text("⏳ Calcul du classement…")
 
     data = fetch_watchlist()
     _update_cache(data)
@@ -884,7 +935,7 @@ async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ranked.sort(key=lambda x: x[1], reverse=True)
 
     if not ranked:
-        await update.message.reply_text("Aucune donnée disponible.")
+        await update.effective_message.reply_text("Aucune donnée disponible.")
         return
 
     ts    = datetime.now().strftime("%d/%m %H:%M")
@@ -896,12 +947,14 @@ async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for i, (name, pct, price, crypto) in enumerate(ranked[-3:][::-1], 1):
         lines.append(f"  {i}. {_pct_emoji(pct)} *{name}* : {_fmt_price(price, crypto)}  `{_fmt_pct(pct)}`")
 
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
     if not ctx.args:
-        await update.message.reply_text(
+        kb = _clavier_choix("alerte", _noms_suivis())
+        await update.effective_message.reply_text(
+            ("🔔 Touche une valeur pour consulter son alerte.\n\n" if kb else "") +
             "Usage :\n"
             "`/alerte NOM BAS HAUT` — seuils\n"
             "`/alerte NOM` — voir / suppress.\n\n"
@@ -909,7 +962,7 @@ async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "`/alerte LVMH 580 700`\n"
             "`/alerte Bitcoin 50000 90000`\n"
             "`/alerte LVMH supprimer`",
-            parse_mode=ParseMode.MARKDOWN
+            parse_mode=ParseMode.MARKDOWN, reply_markup=kb
         )
         return
 
@@ -934,12 +987,12 @@ async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             low_val = numeric_tail[0]
 
     if not name_args:
-        await update.message.reply_text("❌ Impossible de déterminer le nom de la valeur.", parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text("❌ Impossible de déterminer le nom de la valeur.", parse_mode=ParseMode.MARKDOWN)
         return
 
     name = _resolve_name(" ".join(name_args))
     if name is None:
-        await update.message.reply_text(f"❌ *{' '.join(name_args)}* introuvable.", parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text(f"❌ *{' '.join(name_args)}* introuvable.", parse_mode=ParseMode.MARKDOWN)
         return
 
     if cmd_word == "supprimer":
@@ -948,7 +1001,7 @@ async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _state["_triggered"].pop(name, None)
         _save_state()
         msg = f"🗑 Alerte *{name}* supprimée." if removed else f"ℹ️ Pas d'alerte définie pour *{name}*."
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
         return
 
     if low_val is None and high_val is None:
@@ -958,13 +1011,13 @@ async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             crypto = name in CRYPTO_IDS
             l = _fmt_price(existing.get("low"),  crypto) if existing.get("low")  is not None else "—"
             h = _fmt_price(existing.get("high"), crypto) if existing.get("high") is not None else "—"
-            await update.message.reply_text(
+            await update.effective_message.reply_text(
                 f"🔔 *Alerte {name}*\nSeuil bas : {l}\nSeuil haut : {h}\n\n"
                 f"Pour supprimer :\n`/alerte {name} supprimer`",
                 parse_mode=ParseMode.MARKDOWN
             )
         else:
-            await update.message.reply_text(
+            await update.effective_message.reply_text(
                 f"ℹ️ Pas d'alerte définie pour *{name}*.\nUsage : `/alerte {name} BAS HAUT`",
                 parse_mode=ParseMode.MARKDOWN
             )
@@ -980,7 +1033,7 @@ async def cmd_alerte(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _save_state()
     l_str = _fmt_price(low_val,  crypto) if low_val  is not None else "—"
     h_str = _fmt_price(high_val, crypto) if high_val is not None else "—"
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"✅ *Alerte définie — {name}*\n"
         f"🔴 Seuil bas  : {l_str}\n"
         f"🟢 Seuil haut : {h_str}\n",
@@ -994,7 +1047,7 @@ async def cmd_alertes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         triggered = dict(_state["_triggered"])
 
     if not alerts:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Aucune alerte définie.\nUtilise `/alerte NOM BAS HAUT`.",
             parse_mode=ParseMode.MARKDOWN
         )
@@ -1010,21 +1063,48 @@ async def cmd_alertes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         h_str = (_fmt_price(th.get("high"), crypto) + (" 🟢 déclenchée" if t.get("high") else "")) if th.get("high") is not None else "—"
         lines.append(f"*{name}* _{price_str}_\n Bas : {l_str}  |  Haut : {h_str}")
 
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 async def cmd_refresh(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
-    await update.message.reply_text("🔄 Fetch en cours…")
+    await update.effective_message.reply_text("🔄 Fetch en cours…")
     data = fetch_watchlist()
     _update_cache(data)
     ok    = sum(1 for v in data.values() if v)
     ts    = datetime.now().strftime("%d/%m %H:%M:%S")
-    await update.message.reply_text(f"✅ Fetch terminé : {ok}/{len(data)} valeurs Ok\n      {ts}")
+    await update.effective_message.reply_text(f"✅ Fetch terminé : {ok}/{len(data)} valeurs Ok\n      {ts}")
     await _check_alerts(ctx.application.bot, data)
+
+async def cb_boutons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Clic sur un bouton de choix : exécute la commande correspondante sur la valeur choisie."""
+    q = update.callback_query
+    if q is None:
+        return
+    if not _auth(update):
+        await q.answer()
+        return
+    await q.answer()
+    action, _, valeur = (q.data or "").partition("|")
+    handlers = {
+        "cours":   cmd_cours,
+        "retirer": cmd_retirer,
+        "alerte":  cmd_alerte,
+        "liste":   cmd_liste,
+    }
+    handler = handlers.get(action)
+    if handler is None or not valeur:
+        return
+    if action == "retirer":   # évite un second clic sur la même liste
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    ctx.args = valeur.split()
+    await handler(update, ctx)
 
 async def cmd_unknown(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update): return
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Commande inconnue. Tape `/aide` pour la liste des commandes.",
         parse_mode=ParseMode.MARKDOWN
     )
@@ -1047,10 +1127,17 @@ def main():
     app.add_handler(CommandHandler("alerte",   cmd_alerte))
     app.add_handler(CommandHandler("alertes",  cmd_alertes))
     app.add_handler(CommandHandler("refresh",  cmd_refresh))
+    app.add_handler(CallbackQueryHandler(cb_boutons))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
 
     # Message de démarrage + attente NTP
     async def _on_start(app_ref):
+        try:
+            await app_ref.bot.set_my_commands(
+                [BotCommand(c, d) for c, d in MENU_COMMANDES]
+            )
+        except Exception as exc:
+            log.warning(f"Menu de commandes non déclaré : {exc}")
         ntp_ok    = await _attendre_ntp(timeout=60)
         now       = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         ntp_avert = "" if ntp_ok else "\n⚠️ Heure non synchronisée NTP"
