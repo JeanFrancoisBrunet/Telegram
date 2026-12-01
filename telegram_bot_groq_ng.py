@@ -916,14 +916,22 @@ def _veille_clavier_marque(markup, item_id: str, sens: str):
 # ------------------------------------------------------------
 # Callback boutons inline (/model, /resume, /temp, /load, confirmations)
 # ------------------------------------------------------------
+async def _repondre(query, texte=None, alerte: bool = False):
+    """Répond au clic sur un bouton. Telegram refuse cette réponse si le clic est trop ancien (fait pendant
+    que le bot était arrêté ou occupé) : l'échec est journalisé et l'action demandée est quand même traitée."""
+    try:
+        await query.answer(texte, show_alert=alerte)
+    except Exception as exc:
+        logger.info(f"réponse au clic impossible ({_safe_exc_text(exc)})")
+
 async def callback_dispatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
 
     if not await _est_autorise(update):
-        await query.answer("⛔ Accès refusé.", show_alert=True)
+        await _repondre(query, "⛔ Accès refusé.", alerte=True)
         return
 
-    await query.answer()
+    await _repondre(query)
     data = query.data
 
     if data.startswith("vv:"):
