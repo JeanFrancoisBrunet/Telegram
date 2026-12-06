@@ -41,10 +41,14 @@
 #  Auteur : Jean-François BRUNET – JFBConseils – Juin 2026
 #  Mise à jour : Octobre 2026 – diagnostic IMX708 via libcamera
 #                (Motion passe par /dev/video0 via libcamerify)
+#  Mise à jour : Décembre 2026 – contrôle du dossier de captures (présence et
+#                droits) dans /status et au démarrage du bot
 # =============================================================================
 
 import asyncio
+import grp
 import os
+import pwd
 import subprocess
 import time
 import logging
@@ -72,6 +76,7 @@ TOKEN_KEY    = "token_motion"
 SYSTEMCTL                = "/usr/bin/systemctl"
 LIBCAMERIFY              = "/usr/bin/libcamerify"
 MOTION_DEV_VIDEO         = "/dev/video0"   # device vu par Motion via libcamerify
+MOTION_USER              = "motion"        # compte système du service Motion
 PI5_IP                   = "192.168.1.200"
 MOTION_WEB_CTRL          = f"http://{PI5_IP}:8080"
 MOTION_WEB_STREAM        = f"http://{PI5_IP}:8081"
@@ -278,6 +283,56 @@ class MotionController:
                 pass
         return MOTION_CAPTURES_DIR
 
+    @staticmethod
+    def check_capture_dir() -> tuple[str, str]:
+        """Vérifie que le dossier de captures existe et que Motion peut y écrire.
+        Contrôle fait à partir des droits Unix, sans sudo.
+        Retourne (icône, message) : ✅ correct, ❌ panne, ⚠️ non vérifiable."""
+        cap_dir = MotionController.get_capture_dir()
+        try:
+            user = pwd.getpwnam(MOTION_USER)
+        except KeyError:
+            return "⚠️", f"Compte `{MOTION_USER}` introuvable : droits non vérifiés"
+
+        gids = {user.pw_gid}
+        gids.update(g.gr_gid for g in grp.getgrall() if MOTION_USER in g.gr_mem)
+
+        group = grp.getgrgid(os.getgid()).gr_name
+        repair = (
+            f"`sudo install -d -o {MOTION_USER} -g {group} -m 2775 {cap_dir}`"
+        )
+
+        try:
+            if not cap_dir.is_dir():
+                return "❌", f"Dossier de captures absent. Correction :\n{repair}"
+
+            # Dossiers parents : droit de traversée (x) ; dossier cible : w et x
+            real = cap_dir.resolve()
+            for path in [*reversed(real.parents), real]:
+                needed = 0o3 if path == real else 0o1
+                st = path.stat()
+                if st.st_uid == user.pw_uid:
+                    rights = st.st_mode >> 6
+                elif st.st_gid in gids:
+                    rights = st.st_mode >> 3
+                else:
+                    rights = st.st_mode
+                if rights & needed == needed:
+                    continue
+                # Les ACL peuvent accorder des droits invisibles dans le mode Unix
+                if "system.posix_acl_access" in os.listxattr(path):
+                    return "⚠️", f"Droits non vérifiables (ACL) sur `{path}`"
+                if path == real:
+                    return "❌", f"Motion ne peut pas écrire. Correction :\n{repair}"
+                return "❌", f"Motion ne peut pas traverser `{path}`"
+
+            if not os.access(real, os.R_OK | os.W_OK | os.X_OK):
+                return "❌", f"Le bot n'a pas accès au dossier. Correction :\n{repair}"
+        except OSError as e:
+            return "⚠️", f"Vérification du dossier impossible : `{e}`"
+
+        return "✅", "Dossier de captures présent et accessible"
+
 # =============================================================================
 #  CaptureWatcher — surveillance du dossier de captures
 # =============================================================================
@@ -308,6 +363,12 @@ class CaptureWatcher:
                 if Path(f).suffix.lower() in IMAGE_EXTS
             }
         except FileNotFoundError:
+            # Dossier absent : tout fichier présent après sa recréation est nouveau
+            self._known_files = set()
+            self._initialized = True
+            return []
+        except OSError as e:
+            log.warning(f"CaptureWatcher : dossier illisible : {e}")
             return []
 
         if not self._initialized:
@@ -518,11 +579,13 @@ def _build_diagnostics() -> str:
     log_ok  = MotionController.check_log_dir()
     dev_ok  = MotionController.check_device_imx708()
     cap_dir = MotionController.get_capture_dir()
+    cap_icon, cap_msg = MotionController.check_capture_dir()
     lines = [
         f"{'✅' if lc_ok  else '❌'} libcamerify : `{LIBCAMERIFY}`",
         f"{'✅' if svc_ok else '❌'} Service patché (libcamerify dans .service)",
         f"{'✅' if log_ok else '❌'} Dossier de log : `/var/log/motion`",
-        f"{'✅' if dev_ok else '❌'} Caméra IMX708 détectée par libcamera\n",
+        f"{'✅' if dev_ok else '❌'} Caméra IMX708 détectée par libcamera",
+        f"{cap_icon} {cap_msg}\n",
         f"📁 Dossier  : `{cap_dir}`",
         f"🌐 Web Ctrl : `{MOTION_WEB_CTRL}`",
         f"📹 Stream   : `{MOTION_WEB_STREAM}`",
@@ -1024,6 +1087,9 @@ def main():
         ntp_avert = "" if ntp_ok else "\n⚠️ Heure non synchronisée NTP"
         admin_id = _get_admin_chat_id()
         cap_dir  = MotionController.get_capture_dir()
+        cap_icon, cap_msg = MotionController.check_capture_dir()
+        if cap_icon != "✅":
+            log.warning(f"Dossier de captures : {cap_msg}")
 
         if admin_id:
             try:
@@ -1034,7 +1100,8 @@ def main():
                     f"État Motion : {_etat_emoji()}\n"
                     f"↳ Mode : {_mode_emoji()}\n"
                     f"Alertes : {_alertes_emoji()} activées\n"
-                    f"Dossier : `{cap_dir}`\n\n"
+                    f"Dossier : `{cap_dir}`\n"
+                    f"{cap_icon} {cap_msg}\n\n"
                     "Tapez /aide pour les commandes.",
                     parse_mode="Markdown",
                 )

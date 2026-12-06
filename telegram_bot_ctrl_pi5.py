@@ -27,6 +27,8 @@
 #    - Espace disque < 10 %
 #    - Connexion SSH suspecte (via journald)
 #    - scan ClamAV non-bloquant via asyncio.create_task
+#      (sortie écrite dans un fichier journal, messages de suivi réguliers,
+#       délai de sécurité de 6 h)
 #
 #  Prérequis (à installer) :
 #    sudo apt install clamav clamav-daemon fail2ban ufw nmap -y
@@ -38,7 +40,7 @@
 #      chat_id    = VOTRE_CHAT_ID
 #
 #  Auteur : Jean-François BRUNET – JFBConseils – Mai 2026
-#  Rév.   : Octobre 2026
+#  Rév.   : Décembre 2026
 # =============================================================================
 
 import asyncio
@@ -80,7 +82,24 @@ TEMP_ALERT_C   = 75.0
 DISK_ALERT_PCT = 10
 ALERT_INTERVAL = 300    # anti-spam : 5 min entre deux alertes identiques
 WATCH_INTERVAL = 60     # fréquence de la boucle de surveillance (secondes)
-SCAN_TIMEOUT   = 7200   # 120 min — marge pour clamscan
+
+# --- Scan ClamAV -------------------------------------------------------------
+SCAN_TIMEOUT   = 21600  # 6 h — simple filet de sécurité (scan complet mesuré : ~3 h)
+SCAN_HEARTBEAT = 1800   # message de suivi toutes les 30 min pendant le scan
+# Journal de sortie de clamscan (hors /tmp, que /nettoyage vide)
+SCAN_LOG       = Path.home() / ".clamscan_bot.log"
+# Moteur de scan :
+#   "clamdscan" = démon clamav-daemon, multi-cœurs (--multiscan), bien plus rapide ;
+#                 bascule automatiquement sur clamscan si le démon n'est pas actif.
+#   "clamscan"  = scan classique, un seul cœur.
+SCAN_ENGINE    = "clamdscan"
+# Dossiers exclus du scan (expressions régulières, option --exclude-dir de clamscan).
+# Liste vide = tout est scanné.
+# ATTENTION : clamdscan ignore cette liste. Avec le démon, les exclusions se règlent
+# dans /etc/clamav/clamd.conf (directive ExcludePath).
+SCAN_EXCLUDES  = [
+    r"/\.lake/packages/",   # dépendances Lean/Mathlib : très nombreux fichiers git
+]
 
 # Mots-clés bloqués dans /terminal (commandes dangereuses)
 TERMINAL_BLOCKLIST = [
@@ -201,6 +220,12 @@ def _format_uptime() -> str:
     else:
         out, _ = _run(["uptime", "-p"])
         return out
+
+def _fmt_duree(secondes: float) -> str:
+    """Formate une durée en « 2 h 54 min »."""
+    total_min = int(secondes // 60)
+    h, m = divmod(total_min, 60)
+    return f"{h} h {m:02d} min" if h else f"{m} min"
 
 def _truncate(text: str, limit: int = 4000) -> str:
     if len(text) <= limit:
@@ -358,7 +383,7 @@ async def cmd_aide(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/fail2ban — Bans actifs & intrusions\n"
         "/ufw — Statut pare-feu UFW\n"
         "/ufw\\_toggle — ⚠️ On/Off UFW\n"
-        "/scan — Scan ClamAV (~1 H)\n"
+        "/scan — Scan ClamAV\n"
         "/stopscan — Arrêt Scan en cours\n"
         "/wireguard — Statut VPN\n"
         "/vpn — ⚠️ On/Off WireGuard\n"
@@ -605,70 +630,131 @@ async def cmd_vpn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 #  Scan ClamAV — tâche asyncio non-bloquante
 # =============================================================================
 
-async def _scan_task(bot, chat_id: int, bot_data: dict):
-    """Tâche asyncio indépendante — le bot reste disponible pendant toute la durée du scan."""
+def _lire_resultat_scan() -> tuple[list[str], str]:
+    """Lit le journal de clamscan.
+    Retourne (fichiers infectés, bloc « SCAN SUMMARY » ou fin du journal)."""
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "clamscan", "-r", "--infected", SCAN_PATH,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        bot_data["scan_proc"] = proc
-        log.info(f"clamscan lancé — PID {proc.pid}")
+        texte = SCAN_LOG.read_text(errors="replace")
+    except Exception as exc:
+        return [], f"Journal {SCAN_LOG.name} illisible : {exc}"
+    infectes = [l.strip() for l in texte.splitlines() if l.rstrip().endswith("FOUND")]
+    idx = texte.find("----------- SCAN SUMMARY")
+    resume = texte[idx:] if idx >= 0 else texte[-1500:]
+    return infectes, resume.strip()
 
-        await bot.send_message(
-            chat_id,
-            f"✅ *clamscan démarré* (PID {proc.pid})\n"
-            "Le résultat arrivera automatiquement ici.",
+async def _envoyer_sans_risque(bot, chat_id: int, texte: str, **kw):
+    """Envoie un message sans jamais faire échouer la tâche de scan
+    (coupure réseau passagère, par exemple)."""
+    try:
+        await bot.send_message(chat_id, texte, **kw)
+    except Exception as exc:
+        log.warning(f"Envoi Telegram impossible pendant le scan : {exc}")
+
+async def _scan_task(bot, chat_id: int, bot_data: dict):
+    """Tâche asyncio indépendante — le bot reste disponible pendant toute la durée du scan.
+    La sortie de clamscan va dans un fichier (pas de tampon mémoire) ; des messages de
+    suivi sont envoyés régulièrement ; SCAN_TIMEOUT n'est qu'un filet de sécurité."""
+    t0 = time.monotonic()
+    try:
+        moteur = bot_data.get("scan_moteur", "clamscan")
+        if moteur == "clamdscan":
+            # Le démon clamd fait le travail sur plusieurs cœurs ; --fdpass lui
+            # transmet les fichiers ouverts (il peut ainsi lire /home sans droits propres).
+            cmd = ["clamdscan", "--multiscan", "--fdpass", "--infected", SCAN_PATH]
+        else:
+            cmd = ["nice", "-n", "10", "ionice", "-c2", "-n7",
+                   "clamscan", "-r", "--infected"]
+            cmd += [f"--exclude-dir={rx}" for rx in SCAN_EXCLUDES]
+            cmd.append(SCAN_PATH)
+
+        with open(SCAN_LOG, "wb") as logf:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=logf,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        bot_data["scan_proc"] = proc
+        log.info(f"{moteur} lancé — PID {proc.pid}")
+
+        await _envoyer_sans_risque(
+            bot, chat_id,
+            f"✅ *{moteur} démarré* (PID {proc.pid})\n"
+            f"Un message de suivi sera envoyé toutes les {SCAN_HEARTBEAT // 60} min.\n"
+            "Puis, le résultat arrivera ici.",
             parse_mode="Markdown"
         )
 
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=SCAN_TIMEOUT
-            )
-            out = (stdout.decode() + stderr.decode()).strip()
-            rc  = proc.returncode
+        timeout_atteint = False
+        while True:
+            restant = SCAN_TIMEOUT - (time.monotonic() - t0)
+            if restant <= 0:
+                timeout_atteint = True
+                break
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=min(SCAN_HEARTBEAT, restant))
+                break   # clamscan terminé
+            except asyncio.TimeoutError:
+                if time.monotonic() - t0 < SCAN_TIMEOUT:
+                    await _envoyer_sans_risque(
+                        bot, chat_id,
+                        f"⏳ Scan toujours en cours ({_fmt_duree(time.monotonic() - t0)})…"
+                    )
 
-            if rc in (-15, -9, None):
-                # Process tué par /stopscan (SIGTERM = -15)
-                await bot.send_message(chat_id, "🛑 Scan interrompu par /stopscan.")
-            elif rc == 1:
-                await bot.send_message(
-                    chat_id,
-                    f"🚨 *ClamAV — VIRUS DÉTECTÉ !*\n\n`{_truncate(out, 3500)}`",
-                    parse_mode="Markdown"
-                )
-            elif rc == 0:
-                await bot.send_message(
-                    chat_id,
-                    f"✅ *ClamAV — Aucune menace détectée.*\n\n`{_truncate(out, 3500)}`",
-                    parse_mode="Markdown"
-                )
-            else:
-                await bot.send_message(
-                    chat_id,
-                    f"⚠️ *ClamAV — Scan terminé (code {rc}).*\n\n`{_truncate(out, 3500)}`",
-                    parse_mode="Markdown"
-                )
-
-        except asyncio.TimeoutError:
+        if timeout_atteint:
             proc.terminate()
-            await bot.send_message(
-                chat_id,
-                f"⏱ Scan interrompu — timeout {SCAN_TIMEOUT // 60} min dépassé."
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=30)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+            await _envoyer_sans_risque(
+                bot, chat_id,
+                f"⏱ Scan interrompu — délai de sécurité de {SCAN_TIMEOUT // 3600} h dépassé."
+            )
+            return
+
+        rc = proc.returncode
+        duree = _fmt_duree(time.monotonic() - t0)
+        infectes, resume = await asyncio.to_thread(_lire_resultat_scan)
+
+        if bot_data.get("scan_stop") or rc in (-15, -9):
+            # Process arrêté par /stopscan
+            msg = f"🛑 Scan interrompu par /stopscan après {duree}."
+            if infectes:
+                msg += "\n\n🚨 Fichiers infectés trouvés avant l'arrêt :\n" + "\n".join(infectes[:20])
+            await _envoyer_sans_risque(bot, chat_id, msg)
+        elif rc == 1:
+            await _envoyer_sans_risque(
+                bot, chat_id,
+                f"🚨 *ClamAV — VIRUS DÉTECTÉ !* (durée {duree})\n\n"
+                f"`{_truncate(chr(10).join(infectes[:30]), 1500)}`\n\n"
+                f"`{_truncate(resume, 1800)}`",
+                parse_mode="Markdown"
+            )
+        elif rc == 0:
+            await _envoyer_sans_risque(
+                bot, chat_id,
+                f"✅ *ClamAV — Aucune menace détectée.* (durée {duree})\n\n"
+                f"`{_truncate(resume, 3500)}`",
+                parse_mode="Markdown"
+            )
+        else:
+            await _envoyer_sans_risque(
+                bot, chat_id,
+                f"⚠️ *ClamAV — Scan terminé (code {rc}, durée {duree}).*\n\n"
+                f"`{_truncate(resume, 3500)}`\n\n"
+                f"Détail complet : `{SCAN_LOG}`",
+                parse_mode="Markdown"
             )
 
     except Exception as exc:
         log.error(f"Erreur dans _scan_task : {exc}")
-        try:
-            await bot.send_message(chat_id, f"❌ Erreur scan : {exc}")
-        except Exception:
-            pass
+        await _envoyer_sans_risque(bot, chat_id, f"❌ Erreur scan : {exc}")
     finally:
         bot_data["scan_en_cours"] = False
         bot_data["scan_proc"]     = None
         bot_data["scan_task"]     = None
+        bot_data["scan_stop"]     = False
         log.info("Tâche clamscan terminée, état réinitialisé.")
 
 async def cmd_scan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -683,52 +769,72 @@ async def cmd_scan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.bot_data["scan_en_cours"] = True
     ctx.bot_data["scan_proc"]     = None
     ctx.bot_data["scan_task"]     = None
+    ctx.bot_data["scan_stop"]     = False
 
-    now = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    await update.message.reply_text(
-        f"🔍 *Scan ClamAV de* `{SCAN_PATH}`\n"
-        f"📅 {now}\n\n"
-        "⏳ Mise à jour de la base virale en cours…",
-        parse_mode="Markdown"
-    )
+    try:
+        now = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        await update.message.reply_text(
+            f"🔍 *Scan ClamAV de* `{SCAN_PATH}`\n"
+            f"📅 {now}\n\n"
+            "⏳ Mise à jour de la base virale en cours…",
+            parse_mode="Markdown"
+        )
 
-    # Vérifier si clamav-freshclam tourne (il monopolise le verrou du log)
-    svc_status, _ = _run(["systemctl", "is-active", "clamav-freshclam"])
-    service_was_active = svc_status.strip() == "active"
+        # Vérifier si clamav-freshclam tourne (il monopolise le verrou du log)
+        svc_status, _ = _run(["systemctl", "is-active", "clamav-freshclam"])
+        service_was_active = svc_status.strip() == "active"
 
-    if service_was_active:
-        # Arrêt temporaire pour libérer le verrou
-        _run(["systemctl", "stop", "clamav-freshclam"], use_sudo=True)
+        if service_was_active:
+            # Arrêt temporaire pour libérer le verrou
+            _run(["systemctl", "stop", "clamav-freshclam"], use_sudo=True)
 
-    # Mise à jour de la base virale
-    fresh_out, fresh_ok = _run(["freshclam"], use_sudo=True, timeout=120)
+        # Mise à jour de la base virale (dans un thread : ne bloque pas le bot)
+        fresh_out, fresh_ok = await asyncio.to_thread(
+            _run, ["freshclam"], True, 120
+        )
 
-    if service_was_active:
-        # Redémarrage du service après la mise à jour
-        _run(["systemctl", "start", "clamav-freshclam"], use_sudo=True)
+        if service_was_active:
+            # Redémarrage du service après la mise à jour
+            _run(["systemctl", "start", "clamav-freshclam"], use_sudo=True)
 
-    # Interprétation du résultat
-    if fresh_ok:
-        fresh_status = "✅ Base virale mise à jour avec succès."
-    else:
-        out_lower = fresh_out.lower()
-        if "up to date" in out_lower or "à jour" in out_lower:
-            fresh_status = "✅ Base virale déjà à jour."
+        # Choix du moteur de scan (démon si demandé et actif, sinon clamscan)
+        moteur = "clamscan"
+        if SCAN_ENGINE == "clamdscan":
+            daemon, _ = _run(["systemctl", "is-active", "clamav-daemon"])
+            if daemon.strip() == "active":
+                moteur = "clamdscan"
+                # Recharger la base fraîchement mise à jour dans le démon
+                await asyncio.to_thread(_run, ["clamdscan", "--reload"], False, 60)
+        ctx.bot_data["scan_moteur"] = moteur
+
+        # Interprétation du résultat
+        if fresh_ok:
+            fresh_status = "✅ Base virale mise à jour avec succès."
         else:
-            fresh_status = f"⚠️ Mise à jour partielle ou échec :\n`{_truncate(fresh_out, 300)}`"
+            out_lower = fresh_out.lower()
+            if "up to date" in out_lower or "à jour" in out_lower:
+                fresh_status = "✅ Base virale déjà à jour."
+            else:
+                fresh_status = f"⚠️ Mise à jour partielle ou échec :\n`{_truncate(fresh_out, 300)}`"
 
-    await update.message.reply_text(
-        f"{fresh_status}\n\n"
-        "🔍 Lancement du scan…\n"
-        "Résultat envoyé en fin de scan — comptez 45 à 120 minutes.\n"
-        "Le bot reste disponible. Tapez /stopscan pour interrompre.",
-        parse_mode="Markdown"
-    )
+        await update.message.reply_text(
+            f"{fresh_status}\n\n"
+            f"🔍 Lancement du scan ({moteur})…\n"
+            + ("Résultat envoyé en fin de scan.\n"
+               if moteur == "clamdscan" else
+               "Résultat envoyé en fin de scan — comptez environ 3 heures.\n") +
+            "Le bot reste disponible.\nPour interrompre /stopscan",
+            parse_mode="Markdown"
+        )
 
-    task = asyncio.create_task(
-        _scan_task(ctx.bot, update.effective_chat.id, ctx.bot_data)
-    )
-    ctx.bot_data["scan_task"] = task
+        task = asyncio.create_task(
+            _scan_task(ctx.bot, update.effective_chat.id, ctx.bot_data)
+        )
+        ctx.bot_data["scan_task"] = task
+    except Exception:
+        # Ne jamais laisser le drapeau « scan en cours » bloqué après une erreur
+        ctx.bot_data["scan_en_cours"] = False
+        raise
 
 async def cmd_stopscan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Interrompt un scan ClamAV en cours."""
@@ -737,14 +843,16 @@ async def cmd_stopscan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("ℹ️ Aucun scan en cours.")
         return
     try:
+        ctx.bot_data["scan_stop"] = True
         proc.terminate()
         await update.message.reply_text(
             "🛑 *Signal d'arrêt envoyé à clamscan.*\n"
-            "Le résultat partiel sera affiché dans quelques secondes.",
+            "Un message de confirmation arrive dans quelques secondes.",
             parse_mode="Markdown"
         )
         log.info("clamscan interrompu via /stopscan")
     except Exception as exc:
+        ctx.bot_data["scan_stop"] = False
         await update.message.reply_text(f"❌ Impossible d'arrêter le scan : {exc}")
 
 # =============================================================================
