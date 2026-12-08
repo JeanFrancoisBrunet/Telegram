@@ -92,7 +92,7 @@ SCAN_LOG       = Path.home() / ".clamscan_bot.log"
 #   "clamdscan" = démon clamav-daemon, multi-cœurs (--multiscan), bien plus rapide ;
 #                 bascule automatiquement sur clamscan si le démon n'est pas actif.
 #   "clamscan"  = scan classique, un seul cœur.
-SCAN_ENGINE    = "clamdscan"
+SCAN_ENGINE    = "clamscan"
 # Dossiers exclus du scan (expressions régulières, option --exclude-dir de clamscan).
 # Liste vide = tout est scanné.
 # ATTENTION : clamdscan ignore cette liste. Avec le démon, les exclusions se règlent
@@ -640,6 +640,9 @@ def _lire_resultat_scan() -> tuple[list[str], str]:
     infectes = [l.strip() for l in texte.splitlines() if l.rstrip().endswith("FOUND")]
     idx = texte.find("----------- SCAN SUMMARY")
     resume = texte[idx:] if idx >= 0 else texte[-1500:]
+    # clamscan encadre le titre de longues lignes de tirets, trop larges pour un
+    # écran de téléphone : on les réduit à « -- SCAN SUMMARY -- ».
+    resume = re.sub(r"(?m)^-{3,} (.+?) -{3,}$", r"-- \1 --", resume)
     return infectes, resume.strip()
 
 async def _envoyer_sans_risque(bot, chat_id: int, texte: str, **kw):
@@ -822,7 +825,7 @@ async def cmd_scan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"🔍 Lancement du scan ({moteur})…\n"
             + ("Résultat envoyé en fin de scan.\n"
                if moteur == "clamdscan" else
-               "Résultat envoyé en fin de scan — comptez environ 3 heures.\n") +
+               "Résultat envoyé en fin de scan — comptez 2 à 3 heures.\n") +
             "Le bot reste disponible.\nPour interrompre /stopscan",
             parse_mode="Markdown"
         )
@@ -844,13 +847,14 @@ async def cmd_stopscan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     try:
         ctx.bot_data["scan_stop"] = True
+        # Message envoyé AVANT le signal : sinon la tâche de scan (qui annonce
+        # « Scan interrompu… ») répond avant lui et les messages arrivent à l'envers.
+        try:
+            await update.message.reply_text("🛑 Arrêt du scan demandé.")
+        except Exception as exc:
+            log.warning(f"Message /stopscan non envoyé : {exc}")
         proc.terminate()
-        await update.message.reply_text(
-            "🛑 *Signal d'arrêt envoyé à clamscan.*\n"
-            "Un message de confirmation arrive dans quelques secondes.",
-            parse_mode="Markdown"
-        )
-        log.info("clamscan interrompu via /stopscan")
+        log.info("scan interrompu via /stopscan")
     except Exception as exc:
         ctx.bot_data["scan_stop"] = False
         await update.message.reply_text(f"❌ Impossible d'arrêter le scan : {exc}")
