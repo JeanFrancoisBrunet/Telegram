@@ -43,6 +43,8 @@
 #                (Motion passe par /dev/video0 via libcamerify)
 #  Mise à jour : Décembre 2026 – contrôle du dossier de captures (présence et
 #                droits) dans /status et au démarrage du bot
+#  Mise à jour : Décembre 2026 – recréation automatique du dossier de captures
+#                (au démarrage du bot et avant chaque démarrage de Motion)
 # =============================================================================
 
 import asyncio
@@ -149,7 +151,34 @@ def _get_admin_chat_id() -> int | None:
 class MotionController:
 
     @staticmethod
+    def ensure_capture_dir() -> tuple[bool, str]:
+        """Recrée le dossier de captures s'il est absent (sans sudo : le bot
+        tourne sous le compte propriétaire du home). Le dossier est créé en
+        mode 2775 (setgid + écriture groupe) : Motion y écrit via le groupe,
+        à condition que le compte `motion` en soit membre.
+        Retourne (ok, message). message vide si rien à faire."""
+        cap_dir = MotionController.get_capture_dir()
+        if cap_dir.is_dir():
+            return True, ""
+        try:
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(cap_dir, 0o2775)
+        except OSError as e:
+            return False, f"Création du dossier de captures impossible : {e}"
+        log.warning(f"Dossier de captures recréé : {cap_dir}")
+        icon, msg = MotionController.check_capture_dir()
+        if icon == "❌":
+            return False, f"Dossier recréé mais inutilisable par Motion. {msg}"
+        return True, f"Dossier de captures recréé : {cap_dir}"
+
+    @staticmethod
     def _systemctl(action: str) -> tuple[bool, str]:
+        # Avant tout démarrage, s'assurer que le dossier de captures existe
+        # (son absence fait planter Motion au lancement).
+        if action == "start":
+            ok_dir, msg_dir = MotionController.ensure_capture_dir()
+            if not ok_dir:
+                return False, msg_dir
         try:
             result = subprocess.run(
                 ["sudo", SYSTEMCTL, action, "motion"],
@@ -1087,6 +1116,8 @@ def main():
         ntp_avert = "" if ntp_ok else "\n⚠️ Heure non synchronisée NTP"
         admin_id = _get_admin_chat_id()
         cap_dir  = MotionController.get_capture_dir()
+        # Recrée le dossier s'il a disparu, avant de le contrôler
+        await asyncio.to_thread(MotionController.ensure_capture_dir)
         cap_icon, cap_msg = MotionController.check_capture_dir()
         if cap_icon != "✅":
             log.warning(f"Dossier de captures : {cap_msg}")

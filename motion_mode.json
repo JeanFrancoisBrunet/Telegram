@@ -1,6 +1,6 @@
 {
-  "mode": "record",
-  "movie_output": "on",
+  "mode": "stream",
+  "movie_output": "off",
   "conf_path": "/etc/motion/motion.conf",
-  "updated_at": "2026-10-25T19:49:01"
+  "updated_at": "2026-12-20T17:56:51"
 }
