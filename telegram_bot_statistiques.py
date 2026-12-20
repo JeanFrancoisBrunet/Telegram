@@ -7,7 +7,7 @@
 #    ligne) ou un fichier joint (csv, txt, tsv, dat, xlsx) — saisie possible depuis le S23
 #  - Analyses : descriptif, normalité, tests t, Z, F, Poisson, ANOVA, khi², estimation, identification de loi, corrélation,
 #    régression, séries, cartes de contrôle (dont p, np, c et u, avant/après), graphiques, capabilité, R&R (croisée, emboîtée, type 1),
-#    ANOVA à deux facteurs, Kappa, génération de données, analyse par groupe ;
+#    ANOVA à deux facteurs, Kappa et concordance d'attributs, test d'équivalence, khi², génération de données, analyse par groupe ;
 #    menus à boutons, résultats en texte à chasse fixe + graphiques en images
 #  - Les données d'une conversation restent en mémoire du bot (rien n'est écrit sur disque)
 #
@@ -20,8 +20,9 @@
 #  Dépendance : requests (+ R et r-cran-jsonlite pour les calculs)
 #  Lancement  : python3 telegram_bot_statistiques.py
 #  Service    : voir la fiche « Bot Telegram » (systemd, ...)
-#  Auteur : Jean-François BRUNET – JFBConseils – Octobre 2026
-#  Rev.   :
+#  Auteur : Jean-François BRUNET – JFBConseils – Octobre et Décembre 2026
+#  Rev.   : 2026-12-20 (maj après validation de Statistiques.py)
+#         : 
 # =============================================================================
 
 import atexit
@@ -57,7 +58,8 @@ COMMANDES_MENU = [
     ("anovan", "ANOVA à 3 facteurs ou plus"),
     ("rr", "R&R : croisée, emboîtée, type 1"),
     ("capa", "Capabilité (Pp/Ppk, Cp/Cpk)"),
-    ("kappa", "Kappa de Cohen"),
+    ("kappa", "Kappa et concordance d'attributs"),
+    ("equivalence", "Test d'équivalence (TOST)"),
     ("f", "Test F de comparaison de deux variances"),
     ("z", "Test Z (écart-type connu)"),
     ("poisson", "Test de Poisson (1 ou 2 échantillons)"),
@@ -67,7 +69,7 @@ COMMANDES_MENU = [
     ("correlation", "Corrélation"),
     ("regression", "Régression"),
     ("serie", "Série chronologique et tendances"),
-    ("khi2", "Test du khi² d'indépendance"),
+    ("khi2", "Tests du khi² (indépendance, homogénéité, conformité)"),
     ("carte", "Carte de contrôle (X-barre, I-MR, avant/après)"),
     ("cartep", "Cartes p, np, c et u (attributs)"),
     ("graphique", "Graphiques"),
@@ -91,6 +93,7 @@ LIMITE_MESSAGE = 3600
 BTN_MENU = [[("📈 Descriptif", "/descriptif"), ("🔔 Normalité", "/normalite")],
             [("⚖️ Test t", "/t"), ("🧪 ANOVA", "/anova")],
             [("🎯 Capabilité", "/capa"), ("🤝 Kappa", "/kappa")],
+            [("⚖️ Équivalence", "/equivalence"), ("🔢 Khi²", "/khi2")],
             [("📐 R&R", "/rr"), ("🧮 ANOVA 2 facteurs", "/anova2")],
             [("🔬 Test Z", "/z"), ("📐 Estimation", "/estimation")],
             [("🔎 Identif. de loi", "/identification"), ("🔗 Corrélation", "/correlation")],
@@ -329,7 +332,7 @@ class Session:
                  "/t": self.c_t, "/anova": self.c_anova, "/anova2": self.c_anova2, "/anovan": self.c_anovan, "/rr": self.c_rr, "/capa": self.c_capa, "/kappa": self.c_kappa,
                  "/f": self.c_f, "/z": self.c_z, "/poisson": self.c_poisson, "/puissance": self.c_puissance, "/estimation": self.c_estimation,
                  "/identification": self.c_identification, "/correlation": self.c_correlation, "/regression": self.c_regression,
-                 "/serie": self.c_serie, "/khi2": self.c_khi2, "/carte": self.c_carte, "/cartep": self.c_cartep,
+                 "/serie": self.c_serie, "/khi2": self.c_khi2, "/equivalence": self.c_equivalence, "/carte": self.c_carte, "/cartep": self.c_cartep,
                  "/graphique": self.c_graphique, "/generer": self.c_generer, "/illustration": self.c_illustration, "/vocabulaire": self.c_vocabulaire, "/alpha": self.c_alpha, "/groupe": self.c_groupe}
         f = table.get(cmd)
         if f is None:
@@ -359,6 +362,7 @@ class Session:
             "• Fichier joint : csv, txt, tsv, dat, xlsx (20 Mo au maximum). Pour de gros volumes, préférer un fichier "
             "(un message Telegram est limité à 4096 caractères).\n"
             "• Chaque nouvel envoi remplace les données précédentes. /lecture permet de forcer séparateur, décimale, ligne de noms.\n\n"
+            "Analyses : voir le message suivant.", None), msg(
             "Analyses (boutons ou commandes)\n"
             "/descriptif\n/normalite [colonne]\n"
             "/t [X] [Y|0] [welch|apparie|egales] [sup|inf] [mu=valeur]\n"
@@ -366,8 +370,13 @@ class Session:
             "/anova2 [mesures facteurA facteurB] [interaction=non]\n"
             "/anovan mesures facteur1 facteur2 facteur3… [interactions=aucune|2|toutes]   (2 à 6 facteurs)\n"
             "/rr croisee|emboitee [pièces opérateurs mesures] [tol=…] [l=6] [alpha=0,05]   ou   /rr type1 mesures ref=… tol=… [k=20] [l=6]\n"
-            "/capa [colonne] [LSL] [USL] [cible] [σ intra]  (« - » pour une valeur absente)\n"
-            "/kappa [évaluation 1] [évaluation 2]\n"
+            "/capa [colonne] [LSL] [USL] [cible] [σ intra] [sg=colonne|em]  (« - » pour une valeur absente ; sg=colonne : sous-groupes, sg=em : étendues mobiles)\n"
+            "/kappa [évaluation 1] [évaluation 2]   (Kappa de Cohen entre deux évaluations)\n"
+            "/kappa norme NORME éval1 éval2 …   (évaluateurs contre une norme et entre eux ; Kappa de Cohen)\n"
+            "/kappa operateurs NORME A1 A2 A3 B1 B2 B3 …   (essais répétés : l'opérateur est déduit du nom de colonne, intra, entre et contre la norme, Kappa de Fleiss)\n"
+            "/kappa analytique REF ACCEPTATIONS essais=n lit=… lst=… [loi=normale|logistique]   (étude d'attribut analytique)\n"
+            "/kappa long reponse=… evaluateur=… echantillon=… ref=… [essai=…]   (données en format long)\n"
+            "/equivalence X Y marge=… [apparie] [egales]   ou   /equivalence X 0 marge=… cible=…   ou   lim_inf=… lim_sup=… (intervalle asymétrique)\n"
             "/f [X] [Y] [sup|inf]\n"
             "/z [X] σ [mu=…] [sup|inf]   ou   /z X Y σX σY [mu=…]\n"
             "/puissance t1|tpaire|t2|z1|p1|p2|anova [sup|inf] [n=…] [diff=…] [puissance=…] [sd=…] [p0=…] [k=…] [courbe=10,20,40]   (laisser vide une des trois grandeurs n, diff, puissance : elle est calculée)\n"
@@ -377,11 +386,15 @@ class Session:
             "/correlation [colonnes] [spearman|kendall]\n"
             "/regression Y X1 [X2 …] [deg=1|2|3]\n"
             "/serie Y [ordre=colonne] [modeles=lineaire,quadratique,exponentielle,logistique] [horizon=n]\n"
-            "/khi2 A B  (indépendance, données brutes)\n"
+            "/khi2 A B  (indépendance, données brutes)   ·   /khi2 homogeneite A B\n"
+            "/khi2 table C1 C2 … [lib=colonne]  (tableau d'effectifs, une colonne par modalité ; avec homogeneite : test d'homogénéité)\n"
+            "/khi2 conformite VAR [prop=1:1:2]   ou   /khi2 conformite table COL [lib=colonne] [prop=…]  (conformité à une répartition attendue)\n"
+            "/khi2 normale VAR [moyenne=…] [sd=…] [classes=…]  (conformité à la loi normale)\n"
             "/carte colonnes [type=imr|xbar_r|xbar_s] [ordre=col] [phase=col] [rupture=n]\n"
             "/cartep p|np|c|u comptages [effectifs] [n=…] [ordre=col] [phase=col] [rupture=n]   (carte c : sans effectif)\n"
             "/graphique type colonnes   (histogramme, secteurs, barres, bulles, nuage, individuelles, intervalles, boite, probabilite)\n"
             "/generer loi [paramètres] [n=30] [dec=3] [graine=…] [nom=…] [remplace]\n"
+            "   « remplace » : remplace seulement la série du même nom (les autres sont conservées) ; sans lui, un nom déjà pris est renuméroté (X_2). dec = décimales affichées et exportées.\n"
             "/groupe [colonne] [jour|mois|annee] [valeurs=a|b]   (aucun : analyse de l'ensemble) — toutes les analyses sont alors lancées groupe par groupe\n"
             "/illustration [sujet]   ·   /alpha [valeur]\n"
             "/vocabulaire [mot]   (définition d'un terme ; sans argument : la liste)\n"
@@ -609,38 +622,86 @@ class Session:
         return self._res(self.etude.commande("rr_croisee" if mode == "croisee" else "rr_emboitee", params), a_liberer)
 
     def c_capa(self, args, a_liberer):
-        if not args:
-            b, noms = self.boutons_colonnes("/capa")
+        libres, kv = self._kv(args)
+        suffixe = "".join(f" {k}={v}" for k, v in kv.items())
+        if not libres:
+            b, noms = self.boutons_colonnes(f"/capa{suffixe}")
             self.verifier_choix(noms, "numérique")
-            return [msg("Capabilité : quelle série ?", b, remplace=True)]
-        col = self.colonne(args[0])
-        if len(args) == 1:
-            self.attente = {"type": "capa", "col": col}
-            return [msg(f"Capabilité de « {col} » : envoyez les limites sous la forme\nLSL USL [cible] [σ intra-sous-groupe]\n"
+            return [msg("Capabilité : quelle série ? (sous-groupes : sg=<colonne des sous-groupes>, ou sg=em pour des observations individuelles)", b, remplace=True)]
+        col = self.colonne(libres[0])
+        if len(libres) == 1:
+            self.attente = {"type": "capa", "col": col, "sg": kv.get("sg")}
+            return [msg(f"Capabilité de « {col} » : envoyez les limites sous la forme\nLSL USL [cible] [σ intra-sous-groupe] [sg=colonne]\n"
                         "séparées par des espaces ou des points-virgules ; « - » pour une valeur absente.\n"
-                        "Sans σ intra-sous-groupe, seuls Pp et Ppk sont calculés. /annuler pour abandonner.")]
-        return self._capa(col, args[1:], a_liberer)
+                        "Sans σ intra-sous-groupe ni sous-groupes, seuls Pp et Ppk sont calculés ; sg=<colonne> : une colonne qui identifie les sous-groupes "
+                        "(σ intra et σ inter calculés) ; sg=em : observations individuelles (σ intra par les étendues mobiles). /annuler pour abandonner.")]
+        return self._capa(col, libres[1:] + [f"{k}={v}" for k, v in kv.items()], a_liberer)
 
-    def _capa(self, col, jetons, a_liberer):
-        v = [None if j in ("-", "_", "") else st.lire_nombre(j, "une limite") for j in jetons]
+    def _capa(self, col, jetons, a_liberer, sg=None):
+        libres, kv = self._kv(jetons)
+        sg = kv.get("sg") or sg
+        v = [None if j in ("-", "_", "") else st.lire_nombre(j, "une limite") for j in libres]
         v += [None] * (4 - len(v))
-        if len(jetons) < 2 or len(jetons) > 4:
+        if len(libres) < 2 or len(libres) > 4:
             raise st.ErreurStat("Indiquer de 2 à 4 valeurs : LSL USL [cible] [σ intra-sous-groupe].")
         lsl, usl, cible, sig = v[:4]
-        return self._res(self.etude.capabilite(col, lsl, usl, cible, sig), a_liberer)
+        if sg and sg.lower() in ("em", "individuelles", "etendues", "étendues"):
+            sg = "__etendues_mobiles__"
+        elif sg:
+            sg = self.colonne(sg, "tout")
+        return self._res(self.etude.capabilite(col, lsl, usl, cible, sig, sg), a_liberer)
 
     def c_kappa(self, args, a_liberer):
         d = self.donnees()
+        libres, kv = self._kv(args)
         if len(d.noms) < 2:
             raise st.ErreurStat("Le Kappa demande 2 colonnes d'évaluations.")
-        if not args:
-            b, _ = self.boutons_colonnes("/kappa", "tout")
-            return [msg("Kappa : évaluation de référence ?", b, remplace=True)]
-        a = self.colonne(args[0], "tout")
-        if len(args) == 1:
-            b, _ = self.boutons_colonnes(f"/kappa {self.index(a)}", "tout", exclure=(a,))
-            return [msg(f"Référence : {a}. Deuxième évaluation ?", b, remplace=True)]
-        return self._res(self.etude.kappa(a, self.colonne(args[1], "tout")), a_liberer)
+        mode = libres.pop(0).lower() if libres and libres[0].lower() in ("deux", "norme", "operateurs", "analytique", "long") else None
+        if mode is None and not libres and not kv:
+            b = [[("Deux évaluations (Cohen)", "/kappa deux")], [("Évaluateurs contre une norme", "/kappa norme")],
+                 [("Par opérateur (A1, A2, A3…)", "/kappa operateurs")], [("Étude analytique (attribut)", "/kappa analytique")],
+                 [("Format long (une ligne par évaluation)", "/kappa long")]]
+            return [msg("Concordance d'attributs : quel type d'étude ?\n• deux évaluations : Kappa de Cohen entre deux colonnes\n"
+                        "• norme : chaque évaluateur contre une norme, et entre évaluateurs\n"
+                        "• opérateurs : plusieurs essais par opérateur (colonnes A1, A2, A3…), intra, entre et contre la norme\n"
+                        "• analytique : acceptations sur n essais, pièces de référence continue\n"
+                        "• long : réponses, évaluateurs, échantillons, essais et norme en colonnes", b, remplace=True)]
+        if mode in (None, "deux"):                             # forme historique : /kappa A B
+            if not libres:
+                b, _ = self.boutons_colonnes("/kappa", "tout")
+                return [msg("Kappa : évaluation de référence ?", b, remplace=True)]
+            a = self.colonne(libres[0], "tout")
+            if len(libres) == 1:
+                b, _ = self.boutons_colonnes(f"/kappa {self.index(a)}", "tout", exclure=(a,))
+                return [msg(f"Référence : {a}. Deuxième évaluation ?", b, remplace=True)]
+            return self._res(self.etude.kappa(a, self.colonne(libres[1], "tout")), a_liberer)
+        if mode in ("norme", "operateurs"):
+            if not libres:
+                b, _ = self.boutons_colonnes(f"/kappa {mode}", "tout")
+                return [msg("Norme (colonne de référence) ?", b, remplace=True)]
+            ref = self.colonne(libres[0], "tout")
+            evs = [self.colonne(r, "tout") for r in libres[1:]]
+            if not evs:
+                aide_op = (" Les essais d'un même opérateur se terminent par un numéro : A1 A2 A3 → opérateur A." if mode == "operateurs" else "")
+                return self._suite(f"/kappa {mode} {self.index(ref)}", f"Norme : {ref}. Envoyez les colonnes des évaluateurs (numéros ou noms, séparés par des espaces)." + aide_op)
+            return self._res(self.etude.kappa_operateurs(ref, evs) if mode == "operateurs" else self.etude.kappa_reference(ref, evs), a_liberer)
+        suffixe = "".join(f" {k}={v}" for k, v in kv.items())
+        if mode == "analytique":
+            if len(libres) < 2 or "essais" not in kv or ("lit" not in kv and "lst" not in kv):
+                return self._suite(f"/kappa analytique{suffixe}" + "".join(f" {x}" for x in libres),
+                                   "Étude analytique : envoyez la colonne des valeurs de référence, celle du nombre d'acceptations, puis essais=<nombre d'essais par pièce> "
+                                   "lit=<limite inférieure> lst=<limite supérieure> [loi=normale|logistique] (une seule limite suffit).")
+            loi = kv.get("loi", "normale").lower()
+            if loi not in ("normale", "logistique"):
+                raise st.ErreurStat("loi=normale ou loi=logistique.")
+            return self._res(self.etude.attribut_analytique(self.colonne(libres[0]), self.colonne(libres[1]), self._nombre(kv, "essais", "le nombre d'essais"),
+                                                            self._nombre(kv, "lit", "la limite inférieure"), self._nombre(kv, "lst", "la limite supérieure"), loi), a_liberer)
+        cles = ("reponse", "evaluateur", "echantillon", "ref")         # mode « long »
+        if any(c not in kv for c in cles):
+            return self._suite(f"/kappa long{suffixe}", "Format long : envoyez reponse=<colonne des réponses> evaluateur=<colonne des évaluateurs> "
+                                                         "echantillon=<colonne des échantillons> ref=<colonne de la norme> [essai=<colonne des essais>].")
+        return self._res(self.etude.kappa_long(self.colonne(kv["reponse"], "tout"), self.colonne(kv["evaluateur"], "tout"), self.colonne(kv["echantillon"], "tout"),
+                                               self.colonne(kv["essai"], "tout") if kv.get("essai") else None, self.colonne(kv["ref"], "tout")), a_liberer)
 
     # -- nouvelles analyses ---------------------------------------------------------------------
     MOTS_ALT = {"sup": "greater", "inf": "less"}
@@ -739,6 +800,32 @@ class Session:
              "ecart_type": n("sd", "l'écart-type"), "p0": n("p0", "la proportion de référence"),
              "k": n("k", "le nombre de niveaux") or 3, "n_courbe": kv.get("courbe", "")}
         return self._res(self.etude.commande_libre("puissance", p), a_liberer)
+
+    def c_equivalence(self, args, a_liberer):
+        self.donnees()
+        libres, kv = self._kv(args)
+        mots = {a.lower() for a in libres if a.lower() in ("apparie", "appariee", "egales")}
+        libres = [a for a in libres if a.lower() not in ("apparie", "appariee", "egales")]
+        suffixe = "".join(f" {k}={v}" for k, v in kv.items()) + "".join(f" {m}" for m in sorted(mots))
+        if not libres:
+            return self._choisir_col(f"/equivalence{suffixe}", "Test d'équivalence (TOST) : choisir la série X (formulation à valider).")
+        x = self.colonne(libres[0])
+        ix = self.index(x)
+        if len(libres) == 1:
+            b, _ = self.boutons_colonnes(f"/equivalence{suffixe} {ix}", exclure=(x,), supplements=[("Un seul échantillon (valeur cible)", f"/equivalence{suffixe} {ix} 0")])
+            return [msg(f"Série X : {x}. Équivalente à quelle série de référence ?", b, remplace=True)]
+        un = libres[1] == "0"
+        y = None if un else self.colonne(libres[1])
+        asym = "lim_inf" in kv or "lim_sup" in kv
+        if "marge" not in kv and not asym:
+            reste = f"/equivalence{suffixe} {ix} {0 if un else self.index(y)}"
+            return self._suite(reste, "Envoyez la marge d'équivalence : marge=<écart maximal sans importance, dans l'unité des mesures> "
+                                      "(ou lim_inf=… lim_sup=… pour un intervalle asymétrique)" + (" ; cible=<valeur cible>" if un else "") + ".")
+        mode = "un" if un else ("apparie" if mots & {"apparie", "appariee"} else "deux")
+        params = {"mode": mode, "x": x, "y": y, "cible": self._nombre(kv, "cible", "la valeur cible") or 0.0, "variances_egales": "egales" in mots,
+                  "intervalle": "asym" if asym else "sym", "marge": self._nombre(kv, "marge", "la marge"),
+                  "lim_inf": self._nombre(kv, "lim_inf", "la limite inférieure"), "lim_sup": self._nombre(kv, "lim_sup", "la limite supérieure")}
+        return self._res(self.etude.commande("equivalence", params), a_liberer)
 
     def c_poisson(self, args, a_liberer):
         libres, kv = self._kv(args)
@@ -845,14 +932,48 @@ class Session:
         return self._res(self.etude.commande("serie", {"y": y, "ordre": self._facultative(kv, "ordre"), "modeles": modeles,
                                                        "horizon": self._nombre(kv, "horizon", "l'horizon") or 0}), a_liberer)
 
+    MOTS_KHI2 = ("table", "homogeneite", "conformite", "normale")
+
     def c_khi2(self, args, a_liberer):
-        d = self.donnees()
-        if not args:
-            return self._choisir_col("/khi2", "Khi² d'indépendance : variable A (lignes) ?", "tout")
-        a = self.colonne(args[0], "tout")
-        if len(args) == 1:
-            return self._choisir_col(f"/khi2 {self.index(a)}", f"Variable A : {a}. Variable B (colonnes) ?", "tout", exclure=(a,))
-        return self._res(self.etude.commande("khi2", {"test": "independance", "format": "brut", "a": a, "b": self.colonne(args[1], "tout")}), a_liberer)
+        self.donnees()
+        libres, kv = self._kv(args)
+        mots = set()
+        while libres and libres[0].lower() in self.MOTS_KHI2:
+            mots.add(libres.pop(0).lower())
+        suffixe = "".join(f" {k}={v}" for k, v in kv.items())
+        pref = "/khi2" + "".join(f" {m}" for m in ("conformite", "normale", "homogeneite", "table") if m in mots) + suffixe
+        lib = self._facultative(kv, "lib")
+        if "normale" in mots:                                  # conformité à une loi normale (données numériques brutes)
+            if not libres:
+                return self._choisir_col(pref, "Khi² de conformité à la loi normale : quelle série ? (options : moyenne=…, sd=…, classes=…)")
+            var = self.colonne(libres[0])
+            return self._res(self.etude.commande("khi2", {"test": "conformite", "loi": "normale", "format": "brut", "variable": var, "colonnes": [], "libelles": "",
+                                                          "proportions": "", "moyenne": self._nombre(kv, "moyenne", "la moyenne"), "ecart_type": self._nombre(kv, "sd", "l'écart-type"),
+                                                          "classes": self._nombre(kv, "classes", "le nombre de classes")}), a_liberer)
+        if "conformite" in mots:                               # conformité à une répartition attendue
+            prop = kv.get("prop", "").replace(":", " ").replace("/", " ")
+            if "table" in mots:
+                if not libres:
+                    return self._choisir_col(pref, "Khi² de conformité : colonne des effectifs observés ? (options : lib=<colonne des libellés>, prop=1:2:1)")
+                col = self.colonne(libres[0])
+                return self._res(self.etude.commande("khi2", {"test": "conformite", "loi": "repartition", "format": "table", "variable": "", "colonnes": [col],
+                                                              "libelles": lib or "", "proportions": prop, "moyenne": None, "ecart_type": None, "classes": None}), a_liberer)
+            if not libres:
+                return self._choisir_col(pref, "Khi² de conformité : quelle variable (une ligne par individu) ? (option : prop=1:2:1, une proportion par modalité ; vide = égales)", "tout")
+            return self._res(self.etude.commande("khi2", {"test": "conformite", "loi": "repartition", "format": "brut", "variable": self.colonne(libres[0], "tout"),
+                                                          "colonnes": [], "libelles": "", "proportions": prop, "moyenne": None, "ecart_type": None, "classes": None}), a_liberer)
+        test = "homogeneite" if "homogeneite" in mots else "independance"
+        if "table" in mots:                                    # tableau d'effectifs : une colonne par modalité
+            if len(libres) < 2:
+                return self._suite(pref + "".join(f" {x}" for x in libres), "Tableau d'effectifs : envoyez les colonnes d'effectifs (au moins 2, numéros ou noms, séparés par des espaces) ; "
+                                                                           "option lib=<colonne des libellés des lignes>.")
+            return self._res(self.etude.commande("khi2", {"test": test, "format": "table", "a": "", "b": "", "colonnes": self._cols(libres), "libelles": lib or ""}), a_liberer)
+        if not libres:
+            return self._choisir_col(pref, "Khi² d'indépendance : variable A (lignes) ?\n(autres tests : /khi2 table …, /khi2 conformite …, /khi2 normale … — voir /aide)", "tout")
+        a = self.colonne(libres[0], "tout")
+        if len(libres) == 1:
+            return self._choisir_col(f"{pref} {self.index(a)}", f"Variable A : {a}. Variable B (colonnes) ?", "tout", exclure=(a,))
+        return self._res(self.etude.commande("khi2", {"test": test, "format": "brut", "a": a, "b": self.colonne(libres[1], "tout"), "colonnes": [], "libelles": ""}), a_liberer)
 
     def c_carte(self, args, a_liberer):
         self.donnees()
@@ -918,6 +1039,8 @@ class Session:
 
     def c_generer(self, args, a_liberer):
         libres, kv = self._kv(args)
+        remplace = "remplace" in kv or any(a.lower() in ("remplace", "remplacer") for a in libres)
+        libres = [a for a in libres if a.lower() not in ("remplace", "remplacer")]
         lois = {l[1]: l for l in st.LOIS_GENERATION}
         if not libres or libres[0].lower() not in lois:
             b = [[(l[0], f"/generer {l[1]}") for l in st.LOIS_GENERATION[i:i + 2]] for i in range(0, len(st.LOIS_GENERATION), 2)]
@@ -926,7 +1049,8 @@ class Session:
         valeurs = libres[1:]
         if not valeurs and not kv:
             noms = ", ".join(f"{p[1]} (défaut {p[2]})" for p in params)
-            return self._suite(f"/generer {code}", f"{lib} — {desc}\nEnvoyez : {noms} [n=30] [dec=3] [graine=…] [nom=…] [remplace], ou « ok » pour les valeurs par défaut.")
+            return self._suite(f"/generer {code}", f"{lib} — {desc}\nEnvoyez : {noms} [n=30] [dec=3] [graine=…] [nom=…] [remplace], ou « ok » pour les valeurs par défaut.\n"
+                                                   "« remplace » : si une série porte déjà ce nom, elle est remplacée (les autres séries sont conservées).")
         if valeurs == ["ok"]:
             valeurs = []
         if len(valeurs) > len(params):
@@ -937,6 +1061,7 @@ class Session:
             val[cle] = v
         n = int(self._nombre(kv, "n", "le nombre de valeurs") or 30)
         dec = int(self._nombre(kv, "dec", "le nombre de décimales") if "dec" in kv else (0 if code == "aleatoire" else 3))
+        dec = max(0, min(10, dec))
         graine = kv.get("graine")
         if code == "normale":
             vals = st.generer_normale(n, val["moyenne"], val["ecart_type"], dec, graine)
@@ -944,10 +1069,24 @@ class Session:
             vals = st.generer_uniforme(n, val["min"], val["max"], dec, graine)
         else:
             vals = self.etude.generer_loi(code, val, n, dec, graine)
-        nom = kv.get("nom") or f"Serie_{(len(self.etude.donnees.noms) if self.etude.donnees else 0) + 1}"
-        nom = self.etude.generer(nom, vals, remplacer=("remplace" in libres or "remplace" in kv))
+        d0 = self.etude.donnees
+        if kv.get("nom"):
+            demande = kv["nom"]
+        else:                                                  # premier nom « Serie_k » libre
+            k = 1
+            while d0 is not None and d0.nom_pris(f"Serie_{k}"):
+                k += 1
+            demande = f"Serie_{k}"
+        existait = d0 is not None and d0.nom_pris(demande)
+        nom = self.etude.generer(demande, vals, remplacer=remplace, decimales=dec)
         self.brut = None
-        return [msg(f"🎲 {len(vals)} valeur(s) générée(s) ({lib}) : variable « {nom} ».")] + self.apres_chargement("génération")
+        if existait and remplace:
+            etat = f"série « {nom} » remplacée (les autres séries sont conservées)"
+        elif existait:
+            etat = f"le nom « {demande} » existait déjà : variable « {nom} »"
+        else:
+            etat = f"variable « {nom} »"
+        return [msg(f"🎲 {len(vals)} valeur(s) générée(s) ({lib}) : {etat}.")] + self.apres_chargement("génération")
 
     def c_illustration(self, args, a_liberer):
         sujets = dict(st.ILLUSTRATIONS)
@@ -1048,7 +1187,7 @@ class Session:
             return self._res(self.etude.test_t(att["x"], None, mu, alternative=att["alt"]), a_liberer)
         if att["type"] == "capa":
             jetons = [j for j in re.split(r"[;\s]+", texte.strip()) if j != ""]
-            res = self._capa(att["col"], jetons, a_liberer)
+            res = self._capa(att["col"], jetons, a_liberer, att.get("sg"))
             self.attente = None
             return res
         if att["type"] == "suite":

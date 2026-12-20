@@ -6,6 +6,8 @@
 #  - Plans : criblage, factoriel (complet / fractionnaire), Taguchi, surface de réponse, mélange
 #  - Phases : définition des facteurs et génération de la matrice → saisie des réponses →
 #    analyse (ANOVA, effets, graphiques) → graphiques du modèle → prévision → optimisation
+#  - Covariables (covariables=…) pour l'analyse, les graphiques, la prévision et l'optimisation des plans factoriel, de surface et de mélange
+#  - Nombre de points centraux nécessaire pour détecter une courbure (/centres)
 #  - Menus à boutons, résultats en texte à chasse fixe + graphiques en images
 #  - Les plans d'une conversation restent en mémoire du bot (rien n'est écrit sur disque)
 #
@@ -18,8 +20,8 @@
 #  Dépendance : requests (+ R et r-cran-jsonlite pour les calculs)
 #  Lancement  : python3 telegram_bot_doe.py
 #  Service    : voir la fiche « Bot Telegram » (systemd, ...)
-#  Auteur : Jean-François BRUNET – JFBConseils – Novembre 2026
-#  Rev.   :
+#  Auteur : Jean-François BRUNET – JFBConseils – Novembre et Décembre 2026
+#  Rev.   : 20/12/2026 (maj après validation de doe.py)
 # =============================================================================
 
 import atexit
@@ -58,6 +60,7 @@ COMMANDES_MENU = [
     ("graphiques", "Graphiques du modèle (surface, mélange)"),
     ("prevoir", "Prévision avec intervalles"),
     ("optimiser", "Optimiser les réponses"),
+    ("centres", "Nombre de points centraux (puissance)"),
     ("alpha", "Risque α"),
     ("export", "Récupérer le plan en CSV"),
     ("etat", "État du travail en cours"),
@@ -514,7 +517,7 @@ class Session:
         table = {"/start": self.c_start, "/aide": self.c_aide, "/help": self.c_aide, "/etat": self.c_etat, "/effacer": self.c_effacer,
                  "/annuler": self.c_annuler, "/export": self.c_export, "/famille": self.c_famille, "/plan": self.c_plan,
                  "/reponses": self.c_reponses, "/analyse": self.c_analyse, "/graphiques": self.c_graphiques, "/prevoir": self.c_prevoir,
-                 "/optimiser": self.c_optimiser, "/alpha": self.c_alpha}
+                 "/optimiser": self.c_optimiser, "/alpha": self.c_alpha, "/centres": self.c_centres}
         if cmd[1:] in FAMILLES:
             return self.c_definir(cmd[1:], args, suite, a_liberer)
         f = table.get(cmd)
@@ -532,6 +535,8 @@ class Session:
                 return self.integrer(texte, att["standard"])
             if att["type"] == "points":
                 return self.c_prevoir([], texte, a_liberer)
+            if att["type"] == "centres":
+                return self.c_centres([], texte, a_liberer)
         if self.courante in self.plans:                       # colonnes de nombres sans commande : réponses
             try:
                 _, vals = doe.lire_tableau_texte(texte)
@@ -553,16 +558,30 @@ class Session:
             "1. Créer un plan : /criblage /factoriel /taguchi /surface /melange (la commande affiche la syntaxe des facteurs).\n"
             "2. /reponses puis envoyer les mesures (une colonne par réponse, une ligne par essai, dans l'ordre d'exécution du plan ; "
             "« /reponses standard » pour l'ordre standard). Nom de colonne en première ligne facultatif.\n"
-            "3. /analyse [rep=Y1] [modele=…] [reduire] [seuil=0,05]\n"
+            "3. /analyse [rep=Y1] [modele=…] [reduire] [seuil=0,05] [covariables=C1,C2]\n"
             "   Taguchi : /analyse [rep=Y1,Y2] [rsb=plus_grand|plus_petit|nominal_1|nominal_2] [regroupement=non] [confirmation=3]\n"
+            "   reduire : retrait pas à pas des termes dont la p-value dépasse le seuil.\n"
+            "   Avec un facteur qualitatif, l'équation en unités réelles est donnée pour chaque niveau.\n"
             "4. /graphiques [rep=Y1] [X Y] [contour|surface|les_deux] [A=valeur …]   (factoriel, surface, mélange)\n"
             "   Mélange : /graphiques [rep=Y1] [A B C]  (composants du triangle)\n"
             "5. /prevoir   puis un point par ligne : valeurs dans l'ordre des facteurs, ou A=… B=… (lettres des facteurs), "
             "ou « centre », ou « optimum »\n"
             "6. /optimiser [Y1=max] [Y2=min] [Y3=cible:12]   (limites : max:inf:cible, min:cible:sup, cible:valeur:inf:sup)\n\n"
+            "Covariables\n"
+            "Une covariable est une colonne numérique mesurée à chaque essai (par exemple une température relevée) qui n'est pas un facteur du plan : "
+            "elle est prise en compte comme terme du modèle, sans effet à deux niveaux. Saisissez-la comme une réponse (/reponses, avec son nom en "
+            "première ligne), puis indiquez covariables=nom (plusieurs noms séparés par des virgules). Les covariables d'une analyse sont reprises "
+            "par /graphiques, /prevoir et /optimiser tant que vous n'en précisez pas d'autres ; covariables=aucune les retire. "
+            "Elles ne s'appliquent pas aux plans de Taguchi.\n\n"
+            "Nombre de points centraux\n"
+            "/centres effet=… sigma=… [puissance=0,8] [alpha=…] : nombre minimal de points centraux pour détecter une courbure. "
+            "Effet = différence de réponse entre niveau haut et niveau bas à détecter ; sigma = écart-type attendu de la mesure. "
+            "Le calcul porte sur le plan actif (factoriel ou criblage) ; sans plan, ou pour un autre plan, ajoutez facteurs=k "
+            "(et au besoin famille=criblage, type=fractionnaire, fraction=… ou gen=…, methode=…, essais=…, rep=…).\n\n"
             "Modèles (modele=) : criblage ordre1 ordre2 · factoriel ordre1 à ordre4 · surface lineaire interactions quadratique · "
-            "melange lineaire quadratique cubique_special cubique.\n\n"
-            "Autres\n/famille · /plan · /etat · /alpha [valeur] · /export · /effacer · /annuler\n\n"
+            "melange lineaire quadratique cubique_special cubique.\n"
+            "Une option mal orthographiée est refusée avec un message.\n\n"
+            "Autres\n/famille · /plan · /etat · /alpha [valeur] · /export (CSV, point décimal) · /effacer · /annuler\n\n"
             "Les plans ne sont conservés qu'en mémoire du bot, le temps de la conversation.", BTN_MENU)]
 
     def c_annuler(self, args, suite, a_liberer):
@@ -680,6 +699,73 @@ class Session:
         a_liberer.append(_Fichier(dossier))
         return [{"document": chemin}]
 
+    # -- nombre de points centraux (puissance du test de courbure) ------------------------------------------
+    OPT_CENTRES = {"effet", "sigma", "puissance", "alpha", "facteurs", "famille", "type", "methode", "essais", "fraction", "gen", "rep"}
+
+    def _dimension_centres(self, opt):
+        """(essais aux sommets, nombre de paramètres du modèle) : d'après le plan actif, ou d'après facteurs=k et les options du plan."""
+        if "facteurs" in opt:
+            k = entier(opt["facteurs"], "facteurs", 2)
+            fam = opt.get("famille", "factoriel").lower()
+            if fam not in ("factoriel", "criblage"):
+                raise doe.ErreurDOE("famille : factoriel ou criblage.")
+            _, base = parametres_plan(fam, ["x"] * k, {c: v for c, v in opt.items() if c in ("type", "methode", "essais", "fraction", "gen", "rep")})
+            rep = base["repetitions"]
+            if base.get("generateurs"):
+                n = 2 ** (k - len(base["generateurs"]))
+            elif base.get("methode") == "pb":
+                n = base["nb_essais"] or next((t for t in (8, 12, 16, 20, 24, 32) if t - 1 >= k), 32)
+            else:
+                n = 2 ** k
+            nf = n * rep
+        else:
+            if self.courante not in ("factoriel", "criblage") or self.courante not in self.plans:
+                raise doe.ErreurDOE("Le calcul s'applique à un plan factoriel ou de criblage à 2 niveaux : créer d'abord ce plan, "
+                                    "ou indiquer facteurs=k (avec type=, fraction=, gen=, methode=, essais=, rep= comme pour la création du plan).")
+            p = self.plan()
+            k = len(p.noms_facteurs)
+            nf = sum(1 for v in p.cols.get("Type_point", []) if str(v) == "Cube") or p.n
+            fam = self.courante
+        pm = 1 + k + (k * (k - 1) // 2 if fam == "factoriel" else 0)
+        return nf, min(pm, nf)
+
+    def c_centres(self, args, suite, a_liberer):
+        jetons = list(args) + suite.replace(";", " ").split()
+        opt, libres = self._options(jetons, self.OPT_CENTRES)
+        if libres:
+            raise doe.ErreurDOE("Forme attendue : option=valeur (« " + libres[0] + " » n'en est pas une).")
+        if "effet" not in opt or "sigma" not in opt:
+            self.attente = {"type": "centres"}
+            return [msg("🎯 Nombre de points centraux (détection d'une courbure)\n\n"
+                        "Indiquer :\n"
+                        "• effet=…  effet minimal d'un facteur à détecter (différence de réponse entre le niveau haut et le niveau bas)\n"
+                        "• sigma=…  écart-type attendu de la mesure\n"
+                        "• puissance=…  puissance visée (défaut : 0,8)\n"
+                        "• alpha=…  risque α (défaut : celui de /alpha)\n\n"
+                        "Le plan est le plan actif (factoriel ou criblage). Sans plan actif, ou pour un autre plan : "
+                        "facteurs=k, et au besoin famille=criblage, type=fractionnaire, fraction=…, gen=…, methode=…, essais=…, rep=….\n\n"
+                        "/annuler pour abandonner.")]
+        effet = doe.lire_nombre(opt["effet"], "l'effet à détecter")
+        sigma = doe.lire_nombre(opt["sigma"], "l'écart-type")
+        pw = doe.lire_nombre(opt["puissance"], "la puissance") if "puissance" in opt else 0.8
+        al = doe.lire_alpha(opt["alpha"]) if "alpha" in opt else self.alpha
+        if effet is None or sigma is None or pw is None:
+            raise doe.ErreurDOE("Renseigner l'effet à détecter et l'écart-type.")
+        nf, pm = self._dimension_centres(opt)
+        brut, _ = doe.appeler_r("puissance_centres", {"essais_cube": nf, "parametres": pm, "ecart": effet, "sigma": sigma, "puissance": pw, "alpha": al},
+                                None, conserver=False)
+        lignes = [str(x) for x in doe._liste(brut.get("lignes"))]
+        t = brut.get("tables", {}).get("Puissance", {})
+        nc, dd, pu = doe._liste(t.get("Points_centraux")), doe._liste(t.get("ddl_erreur")), doe._liste(t.get("Puissance"))
+        tab = ["Centres  ddl erreur  Puissance"]
+        for a, b, c in list(zip(nc, dd, pu))[:12]:
+            tab.append(f"{int(a):>7}  {int(b):>9}  " + ("—" if c is None else f"{float(c):.3f}".replace(".", ",")))
+        blocs = ["🎯 <b>Nombre de points centraux</b>", esc("\n".join(lignes))] + blocs_pre("\n".join(tab))
+        reco = brut.get("recommande")
+        if isinstance(reco, (int, float)):
+            blocs.append(esc(f"Pour l'utiliser : indiquer centres={int(reco)} à la création du plan."))
+        return [msg(t_, html_=True) for t_ in regrouper(blocs)] + [msg("Suite ?", BTN_MENU)]
+
     # -- réponses ---------------------------------------------------------------------------------
     def c_reponses(self, args, suite, a_liberer):
         p = self.plan()
@@ -710,8 +796,9 @@ class Session:
         return self.integrer(texte, standard)
 
     # -- options communes -----------------------------------------------------------------------
-    def _options(self, args):
-        """args -> (clé=valeur, mots libres)."""
+    def _options(self, args, autorises=None):
+        """args -> (clé=valeur, mots libres). Avec autorises, toute option absente de la liste est refusée (une faute de frappe
+        ne doit pas être ignorée en silence)."""
         opt, libres = {}, []
         for a in args:
             if "=" in a and not a.startswith("="):
@@ -719,7 +806,18 @@ class Session:
                 opt[k.strip().lower()] = v.strip()
             else:
                 libres.append(a)
+        if autorises is not None:
+            inconnues = [k for k in opt if k not in autorises]
+            if inconnues:
+                raise doe.ErreurDOE("Option non reconnue : " + ", ".join(f"« {k} »" for k in inconnues) + ". /aide donne la liste des options.")
         return opt, libres
+
+    OPT_MODELE = ("rep", "reponse", "modele", "seuil", "pseudo", "reduire", "covariables", "cov")
+    OPT_TAGUCHI = ("rep", "reponse", "reponses", "rsb", "regroupement", "confirmation")
+
+    def _codes_facteurs(self):
+        noms = self.plan().noms_facteurs
+        return {lettre(i).lower(): n for i, n in enumerate(noms)} | {n.lower(): n for n in noms}
 
     def _reponse(self, opt, libres, prefixe, a_liberer=None, invite="Quelle réponse ?", suppl=()):
         """Nom de la réponse choisie ; sinon retourne un message de choix (tuple (None, items))."""
@@ -749,8 +847,30 @@ class Session:
             raise doe.ErreurDOE(f"Modèle « {code} » inconnu pour ce plan. Modèles : {', '.join(MODELES_COURTS[cle])}.")
         return code
 
-    def _params_modele(self, opt, libres):
-        """Options du modèle ; celles de la dernière analyse sont reprises si rien n'est précisé."""
+    def _lire_covariables(self, opt, prec):
+        """Covariables : colonnes numériques déjà saisies comme réponses (covariables=A,B ; covariables=aucune pour les retirer).
+        Celles de la dernière analyse sont reprises si rien n'est précisé."""
+        p = self.plan()
+        brut = opt.get("covariables", opt.get("cov"))
+        if brut is None:
+            return [c for c in prec.get("covariables", []) if c in p.reponses]
+        if brut.strip().lower() in ("", "aucune", "aucun", "non", "0", "-"):
+            return []
+        choisies = []
+        for n in [x.strip() for x in re.split(r"[,;]+", brut) if x.strip()]:
+            t = [r for r in p.reponses if r.lower() == n.lower()]
+            if not t:
+                raise doe.ErreurDOE(f"Covariable introuvable : « {n} » (colonnes saisies : {', '.join(p.reponses) or 'aucune'} ; "
+                                    "une covariable se saisit comme une réponse avec /reponses).")
+            if p.nb_renseignes(t[0]) < p.n:
+                raise doe.ErreurDOE(f"La covariable « {t[0]} » doit être renseignée pour tous les essais ({p.nb_renseignes(t[0])}/{p.n}).")
+            if t[0] not in choisies:
+                choisies.append(t[0])
+        return choisies
+
+    def _params_modele(self, opt, libres, reponse=None):
+        """Options du modèle ; celles de la dernière analyse sont reprises si rien n'est précisé.
+        reponse : réponse analysée, retirée des covariables si elle y figure."""
         prec = self.modeles.get(self.courante, {})
         if "reduire" in [l.lower() for l in libres]:
             reduire = True
@@ -762,7 +882,11 @@ class Session:
         p = {"modele": self._modele(opt), "reduire": reduire, "alpha_sortie": seuil}
         if self.courante == "melange":
             p["pseudo"] = booleen(opt["pseudo"], "pseudo") if "pseudo" in opt else prec.get("pseudo", True)
-        self.modeles[self.courante] = dict(p)
+        choisies = self._lire_covariables(opt, prec)
+        self.modeles[self.courante] = {**p, "covariables": choisies}
+        effectives = [c for c in choisies if c != reponse]
+        if effectives:
+            p["covariables"] = effectives
         return p
 
     def _params_taguchi(self, opt):
@@ -794,8 +918,11 @@ class Session:
     # -- analyse ---------------------------------------------------------------------------------
     def c_analyse(self, args, suite, a_liberer):
         p = self.plan()
-        opt, libres = self._options(args)
-        if self.courante == "taguchi":
+        taguchi = self.courante == "taguchi"
+        if taguchi and any(a.lower().startswith(("covariables=", "cov=")) for a in args):
+            raise doe.ErreurDOE("Les covariables ne s'appliquent pas aux plans de Taguchi.")
+        opt, libres = self._options(args, self.OPT_TAGUCHI if taguchi else self.OPT_MODELE)
+        if taguchi:
             params = self._params_taguchi(opt)
         else:
             r, items = self._reponse(opt, libres, "/analyse", invite="Analyse : quelle réponse ?")
@@ -803,7 +930,7 @@ class Session:
                 return items
             if p.nb_renseignes(r) < 2:
                 raise doe.ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins deux essais.")
-            params = {"reponse": r, **self._params_modele(opt, libres)}
+            params = {"reponse": r, **self._params_modele(opt, libres, r)}
         return self._calcul("analyse", params, a_liberer)
 
     def _calcul(self, commande, params, a_liberer):
@@ -816,11 +943,11 @@ class Session:
         cle = self.courante
         if cle not in ("factoriel", "surface", "melange"):
             raise doe.ErreurDOE("Les graphiques du modèle concernent les plans factoriel, de surface et de mélange (l'analyse fournit déjà les graphiques des autres plans).")
-        opt, libres = self._options(args)
+        opt, libres = self._options(args, set(self.OPT_MODELE) | set(self._codes_facteurs()))
         r, items = self._reponse(opt, libres, "/graphiques", invite="Graphiques : quelle réponse ?")
         if items:
             return items
-        params = {"reponse": r, **self._params_modele(opt, libres)}
+        params = {"reponse": r, **self._params_modele(opt, libres, r)}
         noms = p.noms_facteurs
         codes = {lettre(i).lower(): n for i, n in enumerate(noms)}
         codes.update({n.lower(): n for n in noms})
@@ -907,7 +1034,7 @@ class Session:
                 sortie[n] = v if isinstance(v, (int, float)) else doe.lire_nombre(v, f"la valeur de « {n} »")
         return sortie
 
-    CLES_MODELE = ("rep", "reponse", "reponses", "modele", "seuil", "pseudo", "rsb", "regroupement", "confirmation")
+    CLES_MODELE = ("rep", "reponse", "reponses", "modele", "seuil", "pseudo", "rsb", "regroupement", "confirmation", "covariables", "cov")
 
     def c_prevoir(self, args, suite, a_liberer):
         p = self.plan()
@@ -935,7 +1062,7 @@ class Session:
                 if len(lignes) > 1:
                     return [msg("Plusieurs points : préciser la réponse avec rep=Y1 (ex. : /prevoir rep=Y1 puis un point par ligne).")]
                 return [msg("Prévision : quelle réponse ?", b, remplace=True)]
-            params = {"reponse": r, **self._params_modele(opt, [])}
+            params = {"reponse": r, **self._params_modele(opt, [], r)}
         params["points"] = points
         return self._calcul("prevision", params, a_liberer)
 
@@ -950,7 +1077,7 @@ class Session:
             raise doe.ErreurDOE("Aucune réponse renseignée : /reponses pour saisir les mesures.")
         objectifs = {}
         for cle, v in opt.items():
-            if cle in ("modele", "seuil", "pseudo", "reduire"):
+            if cle in ("modele", "seuil", "pseudo", "reduire", "covariables", "cov"):
                 continue
             nom = next((r for r in dispo if r.lower() == cle), None)
             if nom is None:
@@ -995,6 +1122,12 @@ class Session:
                         d[k] = x
             reps.append(d)
         params = {**self._params_modele(opt, libres), "reponses": reps}
+        if "covariables" in params:                           # une réponse optimisée n'est pas une covariable
+            cov = [c for c in params["covariables"] if c not in objectifs]
+            if cov:
+                params["covariables"] = cov
+            else:
+                del params["covariables"]
         return self._calcul("optimisation", params, a_liberer)
 
 
