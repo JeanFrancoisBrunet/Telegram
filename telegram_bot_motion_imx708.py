@@ -86,6 +86,10 @@ MOTION_CAPTURES_DIR      = Path.home() / "motion_captures"
 MOTION_SYSTEMCTL_TIMEOUT = 25   # secondes
 MOTION_STOP_GRACE        = 3    # secondes entre pkill et systemctl stop
 
+# Mode imposé à chaque lancement du bot : "record" (enregistrement .mkv),
+# "stream" (flux continu) ou None pour conserver le dernier mode choisi.
+STARTUP_MODE = "record"
+
 # Surveillance du dossier de captures
 POLL_INTERVAL  = 2     # secondes entre chaque scan du dossier
 ALERT_COOLDOWN = 10    # secondes minimum entre 2 alertes (anti-spam)
@@ -1118,6 +1122,20 @@ def main():
         cap_dir  = MotionController.get_capture_dir()
         # Recrée le dossier s'il a disparu, avant de le contrôler
         await asyncio.to_thread(MotionController.ensure_capture_dir)
+
+        # Mode par défaut au lancement du bot
+        mode_note = ""
+        if STARTUP_MODE and await asyncio.to_thread(get_mode) != STARTUP_MODE:
+            ok_mode = await asyncio.to_thread(
+                MotionController.set_movie_output, STARTUP_MODE == "record"
+            )
+            if ok_mode:
+                if await asyncio.to_thread(MotionController.is_running):
+                    await asyncio.to_thread(MotionController.redemarrer)
+                mode_note = f"\n🎛 Mode remis par défaut : {STARTUP_MODE}"
+                log.info(f"Mode par défaut appliqué au démarrage : {STARTUP_MODE}")
+            else:
+                log.warning("Impossible d'appliquer le mode par défaut au démarrage.")
         cap_icon, cap_msg = MotionController.check_capture_dir()
         if cap_icon != "✅":
             log.warning(f"Dossier de captures : {cap_msg}")
@@ -1129,7 +1147,7 @@ def main():
                     f"🎥 *Bot Motion démarré*\n"
                     f"📅 {now}{ntp_avert}\n\n"
                     f"État Motion : {_etat_emoji()}\n"
-                    f"↳ Mode : {_mode_emoji()}\n"
+                    f"↳ Mode : {_mode_emoji()}{mode_note}\n"
                     f"Alertes : {_alertes_emoji()} activées\n"
                     f"Dossier : `{cap_dir}`\n"
                     f"{cap_icon} {cap_msg}\n\n"
